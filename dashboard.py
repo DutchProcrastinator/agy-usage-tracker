@@ -28,6 +28,8 @@ OUTPUT_FILE = ROOT_DIR / "dashboard.html"
 DEFAULT_PORT = 8765
 TOKEN_FIELDS = ("steps", "input_tokens", "cache_read_tokens", "output_tokens")
 RECENT_DAYS = 7
+FIVE_HOURS = timedelta(hours=5)
+IDLE_RESET_SLACK = timedelta(minutes=1)
 
 
 def load_snapshots(data_path: Path = DATA_FILE) -> list[dict]:
@@ -100,8 +102,10 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
                 if reset_val and ("five hour" in b_name.lower() or "5h" in b_id.lower()):
                     try:
                         reset_dt = datetime.fromisoformat(reset_val.replace("Z", "+00:00"))
-                        five_hour_starts.add(reset_dt.isoformat())
-                        five_hour_starts.add((reset_dt - timedelta(hours=5)).isoformat())
+                        # An unused limit reports "now + 5h" on every snapshot: no window has started.
+                        if reset_dt - datetime.fromisoformat(ts) < FIVE_HOURS - IDLE_RESET_SLACK:
+                            five_hour_starts.add(reset_dt.isoformat())
+                            five_hour_starts.add((reset_dt - FIVE_HOURS).isoformat())
                     except ValueError:
                         pass
                 entry["_last_reset"] = reset_val
