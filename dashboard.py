@@ -64,8 +64,22 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
                         "group": g_name,
                         "name": b_name,
                         "points": [],
+                        "_last_reset": None,
                     }
-                series_map[b_id]["points"].append({"t": ts, "v": pct})
+                entry = series_map[b_id]
+                points = entry["points"]
+                prev_reset = entry["_last_reset"]
+                if points and prev_reset:
+                    try:
+                        prev_dt = datetime.fromisoformat(points[-1]["t"])
+                        curr_dt = datetime.fromisoformat(ts)
+                        reset_dt = datetime.fromisoformat(prev_reset.replace("Z", "+00:00"))
+                        if prev_dt < reset_dt < curr_dt:
+                            points.append({"t": reset_dt.isoformat(), "v": 100.0})
+                    except ValueError:
+                        pass
+                points.append({"t": ts, "v": pct})
+                entry["_last_reset"] = bucket.get("reset_time")
 
     if snapshots:
         last_groups = (
