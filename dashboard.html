@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY Usage Tracker</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .container { max-width: 1100px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      margin-bottom: 24px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+    }
+    h1 { margin: 0; font-size: 1.5rem; }
+    .meta { color: var(--muted); font-size: 0.875rem; }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card-group { font-size: 0.75rem; color: var(--accent); text-transform: uppercase; letter-spacing: 0.04em; }
+    .card-name { font-size: 0.95rem; margin: 4px 0 10px; color: var(--text); }
+    .card-pct { font-size: 1.75rem; font-weight: 700; }
+    .card-reset { font-size: 0.78rem; color: var(--muted); margin-top: 8px; }
+    .chart-panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+    }
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.85rem; }
+    .legend-item { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+    .swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+    canvas { width: 100%; height: 340px; display: block; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>AGY Usage Tracker</h1>
+      <div class="meta" id="meta"></div>
+    </header>
+    <section class="cards" id="cards"></section>
+    <section class="chart-panel">
+      <div class="chart-header">
+        <strong>Remaining Quota (%) Over Time</strong>
+        <div class="legend" id="legend"></div>
+      </div>
+      <canvas id="chart"></canvas>
+    </section>
+  </div>
+  <script>
+    const DATA = {"cards": [{"id": "gemini-weekly", "group": "Gemini Models", "name": "Weekly Limit Remaining", "pct": 20.3, "reset_time": "2026-12-16T19:04:45Z", "description": "You have used some of your weekly limit, it will fully refresh in 4 days, 17 hours."}, {"id": "gemini-5h", "group": "Gemini Models", "name": "Five Hour Limit Remaining", "pct": 63.5, "reset_time": "2026-12-12T03:22:13Z", "description": "You have used some of your 5-hour limit, it will fully refresh in 1 hour, 45 minutes."}, {"id": "3p-weekly", "group": "Claude and GPT models", "name": "Weekly Limit Remaining", "pct": 52.3, "reset_time": "2026-12-17T19:00:58Z", "description": "You have used some of your weekly limit, it will fully refresh in 5 days, 17 hours."}, {"id": "3p-5h", "group": "Claude and GPT models", "name": "Five Hour Limit Remaining", "pct": 100.0, "reset_time": "", "description": ""}], "series": [{"id": "gemini-weekly", "group": "Gemini Models", "name": "Weekly Limit Remaining", "points": [{"t": "2026-12-12T01:13:59.011283+00:00", "v": 20.43}, {"t": "2026-12-12T01:16:38.771233+00:00", "v": 20.4}, {"t": "2026-12-12T01:21:38.963287+00:00", "v": 20.35}, {"t": "2026-12-12T01:26:39.330263+00:00", "v": 20.34}, {"t": "2026-12-12T01:31:39.619090+00:00", "v": 20.34}, {"t": "2026-12-12T01:36:40.278242+00:00", "v": 20.34}]}, {"id": "gemini-5h", "group": "Gemini Models", "name": "Five Hour Limit Remaining", "points": [{"t": "2026-12-12T01:13:59.011283+00:00", "v": 64.84}, {"t": "2026-12-12T01:16:38.771233+00:00", "v": 64.73}, {"t": "2026-12-12T01:21:38.963287+00:00", "v": 64.51}, {"t": "2026-12-12T01:26:39.330263+00:00", "v": 64.48}, {"t": "2026-12-12T01:31:39.619090+00:00", "v": 64.48}, {"t": "2026-12-12T01:36:40.278242+00:00", "v": 63.48}]}, {"id": "3p-weekly", "group": "Claude and GPT models", "name": "Weekly Limit Remaining", "points": [{"t": "2026-12-12T01:13:59.011283+00:00", "v": 52.31}, {"t": "2026-12-12T01:16:38.771233+00:00", "v": 52.31}, {"t": "2026-12-12T01:21:38.963287+00:00", "v": 52.31}, {"t": "2026-12-12T01:26:39.330263+00:00", "v": 52.31}, {"t": "2026-12-12T01:31:39.619090+00:00", "v": 52.31}, {"t": "2026-12-12T01:36:40.278242+00:00", "v": 52.31}]}, {"id": "3p-5h", "group": "Claude and GPT models", "name": "Five Hour Limit Remaining", "points": [{"t": "2026-12-12T01:13:59.011283+00:00", "v": 100.0}, {"t": "2026-12-12T01:16:38.771233+00:00", "v": 100.0}, {"t": "2026-12-12T01:21:38.963287+00:00", "v": 100.0}, {"t": "2026-12-12T01:26:39.330263+00:00", "v": 100.0}, {"t": "2026-12-12T01:31:39.619090+00:00", "v": 100.0}, {"t": "2026-12-12T01:36:40.278242+00:00", "v": 100.0}]}], "snapshotCount": 6, "lastTimestamp": "2026-12-12T01:36:40.278242+00:00", "generatedAt": "2026-12-12 02:37:07 CET"};
+    const COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f87171", "#f472b6"];
+
+    document.getElementById("meta").textContent =
+      `Snapshots: ${DATA.snapshotCount} | Last snapshot: ${DATA.lastTimestamp} | Built: ${DATA.generatedAt}`;
+
+    const cardsEl = document.getElementById("cards");
+    if (!DATA.cards.length) {
+      cardsEl.innerHTML = '<div class="card">No usage snapshots found yet.</div>';
+    } else {
+      DATA.cards.forEach((c) => {
+        const div = document.createElement("div");
+        div.className = "card";
+        const pctText = c.pct === null ? "N/A" : `${c.pct}%`;
+        const resetText = c.reset_time ? `Resets: ${new Date(c.reset_time).toLocaleString()}` : "No active reset window";
+        div.innerHTML = `
+          <div class="card-group">${c.group}</div>
+          <div class="card-name">${c.name}</div>
+          <div class="card-pct">${pctText}</div>
+          <div class="card-reset">${resetText}</div>
+        `;
+        cardsEl.appendChild(div);
+      });
+    }
+
+    const legendEl = document.getElementById("legend");
+    DATA.series.forEach((s, idx) => {
+      const color = COLORS[idx % COLORS.length];
+      const item = document.createElement("div");
+      item.className = "legend-item";
+      item.innerHTML = `<span class="swatch" style="background:${color}"></span>${s.group} — ${s.name}`;
+      legendEl.appendChild(item);
+    });
+
+    function drawChart() {
+      const canvas = document.getElementById("chart");
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = rect.width * dpr;
+      canvas.height = rect.height * dpr;
+      const ctx = canvas.getContext("2d");
+      ctx.scale(dpr, dpr);
+
+      const w = rect.width;
+      const h = rect.height;
+      const pad = { top: 16, right: 20, bottom: 34, left: 44 };
+      const plotW = w - pad.left - pad.right;
+      const plotH = h - pad.top - pad.bottom;
+
+      ctx.clearRect(0, 0, w, h);
+      ctx.strokeStyle = "#334155";
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "12px sans-serif";
+      ctx.lineWidth = 1;
+
+      for (let pct = 0; pct <= 100; pct += 25) {
+        const y = pad.top + plotH * (1 - pct / 100);
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(w - pad.right, y);
+        ctx.stroke();
+        ctx.fillText(`${pct}%`, 6, y + 4);
+      }
+
+      const allTimes = DATA.series.flatMap((s) => s.points.map((p) => new Date(p.t).getTime()));
+      if (!allTimes.length) {
+        ctx.fillText("No time-series data to plot.", pad.left + 12, pad.top + 24);
+        return;
+      }
+      const minT = Math.min(...allTimes);
+      const maxT = Math.max(...allTimes);
+      const spanT = Math.max(1, maxT - minT);
+
+      ctx.fillText(new Date(minT).toLocaleTimeString(), pad.left, h - 10);
+      if (maxT > minT) {
+        const endLabel = new Date(maxT).toLocaleTimeString();
+        ctx.fillText(endLabel, w - pad.right - ctx.measureText(endLabel).width, h - 10);
+      }
+
+      DATA.series.forEach((s, idx) => {
+        const color = COLORS[idx % COLORS.length];
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        s.points.forEach((p, i) => {
+          const t = new Date(p.t).getTime();
+          const x = pad.left + ((t - minT) / spanT) * plotW;
+          const y = pad.top + plotH * (1 - p.v / 100);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        s.points.forEach((p) => {
+          const t = new Date(p.t).getTime();
+          const x = pad.left + ((t - minT) / spanT) * plotW;
+          const y = pad.top + plotH * (1 - p.v / 100);
+          ctx.beginPath();
+          ctx.arc(x, y, 3, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      });
+    }
+
+    drawChart();
+    window.addEventListener("resize", drawChart);
+  </script>
+</body>
+</html>
