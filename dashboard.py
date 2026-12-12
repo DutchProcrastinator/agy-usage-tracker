@@ -28,7 +28,6 @@ OUTPUT_FILE = ROOT_DIR / "dashboard.html"
 DEFAULT_PORT = 8765
 TOKEN_FIELDS = ("steps", "input_tokens", "cache_read_tokens", "output_tokens")
 RECENT_DAYS = 7
-GAP_THRESHOLD = timedelta(minutes=15)
 
 
 def load_snapshots(data_path: Path = DATA_FILE) -> list[dict]:
@@ -46,24 +45,6 @@ def load_snapshots(data_path: Path = DATA_FILE) -> list[dict]:
             except json.JSONDecodeError as exc:
                 print(f"Skipping malformed JSONL line {line_no}: {exc}", file=sys.stderr)
     return snapshots
-
-
-def find_gaps(snapshots: list[dict]) -> list[list[str]]:
-    """Return [start, end] timestamps of stretches with no snapshot for over GAP_THRESHOLD."""
-    stamps: list[tuple[datetime, str]] = []
-    for snap in snapshots:
-        ts = snap.get("timestamp")
-        if not ts:
-            continue
-        try:
-            stamps.append((datetime.fromisoformat(ts), ts))
-        except ValueError as exc:
-            print(f"Skipping bad snapshot timestamp {ts!r}: {exc}", file=sys.stderr)
-    return [
-        [start, end]
-        for (start_dt, start), (end_dt, end) in zip(stamps, stamps[1:])
-        if end_dt - start_dt > GAP_THRESHOLD
-    ]
 
 
 def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
@@ -300,7 +281,6 @@ def render_html(snapshots: list[dict], sidecars: dict[str, list[dict]] | None = 
             "cards": latest_cards,
             "series": list(series_map.values()),
             "fiveHourStarts": five_hour_starts,
-            "gaps": find_gaps(snapshots),
             "snapshotCount": len(snapshots),
             "lastTimestamp": last_ts,
             "generatedAt": generated_at,
@@ -751,9 +731,6 @@ def render_html(snapshots: list[dict], sidecars: dict[str, list[dict]] | None = 
       }}
       ctx.restore();
 
-      const gaps = (DATA.gaps || []).map(([a, b]) => [new Date(a).getTime(), new Date(b).getTime()]);
-      const crossesGap = (t0, t1) => gaps.some(([a, b]) => t0 < b && t1 > a);
-
       visibleSeries.forEach(({{ pts, idx }}) => {{
         const color = COLORS[idx % COLORS.length];
         ctx.strokeStyle = color;
@@ -764,7 +741,7 @@ def render_html(snapshots: list[dict], sidecars: dict[str, list[dict]] | None = 
           const t = new Date(p.t).getTime();
           const x = pad.left + ((t - minT) / spanT) * plotW;
           const y = pad.top + plotH * (1 - (p.v - minY) / spanY);
-          if (i === 0 || crossesGap(new Date(pts[i - 1].t).getTime(), t)) ctx.moveTo(x, y);
+          if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }});
         ctx.stroke();
