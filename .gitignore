@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local data logs
+data/
+
+# OS / Editor
+.DS_Store
+*.swp
+.env
+.env.local
+.vscode/
+.idea/
