@@ -14,8 +14,7 @@ import threading
 import time
 
 from transcript_stats import (
-    DEFAULT_BACKUP_DIR as BRAIN_BACKUP_DIR,
-    DEFAULT_BRAIN_DIR,
+    SOURCES,
     TRANSCRIPT_RELPATH,
     as_int,
     load_all_sidecars,
@@ -156,19 +155,25 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
     return latest_cards, series_map, sorted(five_hour_starts)
 
 
-def brain_signature(brain_dir: Path = DEFAULT_BRAIN_DIR) -> tuple[int, int]:
-    """Return (transcript count, newest transcript mtime_ns) so the watcher sees new CLI activity."""
+def brain_signature(brain_dir: Path) -> tuple[int, int]:
+    """Return (transcript count, newest transcript mtime_ns) so the watcher sees new CLI or IDE activity."""
     if not brain_dir.is_dir():
         return (0, 0)
     mtimes = [p.stat().st_mtime_ns for p in brain_dir.glob(f"*/{TRANSCRIPT_RELPATH}")]
     return (len(mtimes), max(mtimes, default=0))
 
 
+def activity_signature() -> tuple:
+    """Return the brain signature of every transcript source."""
+    return tuple(brain_signature(brain_dir) for brain_dir, _ in SOURCES.values())
+
+
 def sync_transcripts() -> None:
-    """Refresh the transcript sidecars and print any errors to stderr."""
-    report = sync(DEFAULT_BRAIN_DIR, BRAIN_BACKUP_DIR)
-    for error in report["errors"]:
-        print(f"Transcript error: {error}", file=sys.stderr)
+    """Refresh the transcript sidecars for every source and print any errors to stderr."""
+    for name, (brain_dir, backup_dir) in SOURCES.items():
+        report = sync(brain_dir, backup_dir)
+        for error in report["errors"]:
+            print(f"Transcript error ({name}): {error}", file=sys.stderr)
 
 
 def sum_model_totals(sidecars: list[dict]) -> dict[str, dict[str, int]]:
@@ -204,8 +209,11 @@ def html_table(headers: list[str], rows: list[list]) -> str:
     return f'<table class="tokens"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>'
 
 
-def render_transcript_html(sidecars: list[dict]) -> str:
-    """Render the Antigravity CLI token panel: totals per model and the most recent days."""
+PANEL_TITLES = {"cli": "Antigravity CLI Tokens", "ide": "Antigravity IDE Tokens"}
+
+
+def render_transcript_html(title: str, sidecars: list[dict]) -> str:
+    """Render one token panel: totals per model and the most recent active days."""
     if not sidecars:
         body = '<p class="muted">No transcript stats yet. Run <code>python3 transcript_stats.py</code>.</p>'
     else:
@@ -227,14 +235,17 @@ def render_transcript_html(sidecars: list[dict]) -> str:
         )
     return (
         '<section class="chart-panel transcript-panel">'
-        '<div class="chart-header"><strong>Antigravity CLI Tokens</strong></div>'
+        f'<div class="chart-header"><strong>{escape(title)}</strong></div>'
         f"{body}</section>"
     )
 
 
-def render_html(snapshots: list[dict], sidecars: list[dict] | None = None) -> str:
-    """Render a self-contained dashboard.html string from parsed snapshots and transcript sidecars."""
-    transcript_html = render_transcript_html(sidecars or [])
+def render_html(snapshots: list[dict], sidecars: dict[str, list[dict]] | None = None) -> str:
+    """Render a self-contained dashboard.html string from parsed snapshots and per-source transcript sidecars."""
+    sidecars = sidecars or {}
+    transcript_html = "".join(
+        render_transcript_html(PANEL_TITLES[name], sidecars.get(name, [])) for name in SOURCES
+    )
     latest_cards, series_map, five_hour_starts = extract_series(snapshots)
     last_ts = snapshots[-1].get("timestamp", "N/A") if snapshots else "No data yet"
     generated_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -375,6 +386,7 @@ def render_html(snapshots: list[dict], sidecars: list[dict] | None = None) -> st
     }}
     .timespan-input {{ width: 72px; }}
     canvas {{ width: 100%; height: 340px; display: block; }}
+    .chart-panel + .chart-panel {{ margin-top: 24px; }}
     .transcript-panel h4 {{ margin: 16px 0 0; font-size: 0.95rem; }}
     .transcript-panel .muted {{ color: #94a3b8; font-size: 0.9rem; }}
     table.tokens {{ width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.9rem; }}
@@ -713,7 +725,8 @@ def build_dashboard(data_path: Path = DATA_FILE, output_path: Path = OUTPUT_FILE
     """Regenerate output_path from data_path and the transcript sidecars."""
     snapshots = load_snapshots(data_path)
     sync_transcripts()
-    html_text = render_html(snapshots, load_all_sidecars(BRAIN_BACKUP_DIR))
+    sidecars = {name: load_all_sidecars(backup_dir) for name, (_, backup_dir) in SOURCES.items()}
+    html_text = render_html(snapshots, sidecars)
     output_path.write_text(html_text, encoding="utf-8")
     print(f"Generated {output_path.name} ({len(snapshots)} snapshots)")
 
@@ -732,7 +745,7 @@ def watch_loop(
             data_sig = (stat.st_mtime_ns, stat.st_size)
         else:
             data_sig = (0, 0)
-        sig = (data_sig, brain_signature())
+        sig = (data_sig, activity_signature())
         if sig != last_sig:
             build_dashboard(data_path, output_path)
             last_sig = sig

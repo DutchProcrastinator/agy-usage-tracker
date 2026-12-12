@@ -28,6 +28,13 @@ UNKNOWN_MODEL = "unknown"
 TOKEN_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
 DEFAULT_BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 DEFAULT_BACKUP_DIR = Path.home() / ".gemini" / "backup" / "antigravity-brain"
+IDE_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+IDE_BACKUP_DIR = Path.home() / ".gemini" / "backup" / "antigravity-ide-brain"
+# Each source keeps its own sidecar folder so CLI and IDE stats stay separate.
+SOURCES = {
+    "cli": (DEFAULT_BRAIN_DIR, DEFAULT_BACKUP_DIR),
+    "ide": (IDE_BRAIN_DIR, IDE_BACKUP_DIR),
+}
 
 
 def sha256_hex(data: bytes) -> str:
@@ -212,17 +219,21 @@ def print_totals(sidecars: list[dict]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Sync sidecars and print totals. Returns 0 on success, 1 if any transcript failed."""
+    """Sync sidecars for each source and print totals. Returns 0 on success, 1 if any transcript failed."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--brain-dir", type=Path, default=DEFAULT_BRAIN_DIR)
-    parser.add_argument("--backup-dir", type=Path, default=DEFAULT_BACKUP_DIR)
+    parser.add_argument("--source", choices=[*SOURCES, "all"], default="all",
+                        help="which Antigravity install to read (default: all)")
     args = parser.parse_args(argv)
-    report = sync(args.brain_dir, args.backup_dir)
-    for error in report["errors"]:
-        print(f"Error: {error}", file=sys.stderr)
-    print(f"updated={report['updated']} unchanged={report['unchanged']} errors={len(report['errors'])}")
-    print_totals(load_all_sidecars(args.backup_dir))
-    return 1 if report["errors"] else 0
+    failed = False
+    for name in (SOURCES if args.source == "all" else [args.source]):
+        brain_dir, backup_dir = SOURCES[name]
+        report = sync(brain_dir, backup_dir)
+        for error in report["errors"]:
+            print(f"Error: {error}", file=sys.stderr)
+        failed = failed or bool(report["errors"])
+        print(f"[{name}] updated={report['updated']} unchanged={report['unchanged']} errors={len(report['errors'])}")
+        print_totals(load_all_sidecars(backup_dir))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

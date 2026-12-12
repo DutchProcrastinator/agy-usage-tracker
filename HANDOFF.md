@@ -1,6 +1,9 @@
 # HANDOFF.md
 
 ## Completed
+- Added the Antigravity IDE source. `transcript_stats.py` now reads `~/.gemini/antigravity/brain/` as well as the CLI brain, with separate sidecar folders (`antigravity-brain` for CLI, `antigravity-ide-brain` for IDE). The dashboard has an "Antigravity IDE Tokens" panel next to the CLI one. Verified: IDE has 60 conversations and 2,036 steps, and the totals match the raw sums. No conversation appears in both sources.
+- Added a 24px gap between stacked chart boxes (`.chart-panel + .chart-panel`).
+- Restarted `agy-usage-dashboard.service`; the served page has both panels. Not yet checked in a browser.
 - `dashboard.py` now shows an "Antigravity CLI Tokens" panel: totals per model and the last 7 active UTC days. It reads the sidecars through `transcript_stats.py` and re-syncs them on each build. The watcher also rebuilds when transcript activity changes.
 - Verified: `dashboard.py --once` exits 0 from another working directory (188 snapshots). The panel's totals match the importer's. Not yet checked in a browser.
 - Added `transcript_stats.py`: reads `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` and writes one counts-only sidecar per conversation to `~/.gemini/backup/antigravity-brain/`. Incremental: unchanged files are skipped by size and SHA-256.
@@ -11,6 +14,5 @@
 - `dashboard.py`, `dashboard.html` have uncommitted changes: the new panel, plus the older changes from before this session. `systemd/` is untracked.
 
 ## Next Step
-- Open `dashboard.html` in a browser and check the new panel's layout.
-- Then commit the panel as its own change, separate from the older `dashboard.py` changes.
-- Files: `dashboard.py`, `TASKS.md`.
+- Commit the IDE source and the spacing change.
+- Files: `transcript_stats.py`, `dashboard.py`, `README.md`, `TASKS.md`.
