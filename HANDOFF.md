@@ -1,12 +1,13 @@
 # HANDOFF.md
 
 ## Completed
-- Created `dashboard.py` (Python 3 stdlib) to watch `data/usage.jsonl`, regenerate `dashboard.html` on changes, and serve on port `8765` (port `8000` disallowed).
-- Added interactive model/bucket toggles, inline SVG remaining-usage pie charts, and automatic `100%` reset-point interpolation across snapshot gaps.
-- Published repository to GitHub (`DutchProcrastinator/agy-usage-tracker`, `origin/main`).
+- Updated `dashboard.py` to run `tracker.py` on startup and every 5 minutes (`--poll-interval 300`).
+- Projected past `reset_time` to `100.0%` with a vertical step-up (`reset_time - 1s` pre-reset point).
+- Added `<meta http-equiv="refresh" content="60" />`, time-span presets + custom range controls, dynamic Y-axis zooming, and `localStorage` state persistence.
 
 ## Current State
-- `origin/main` is up to date; `dashboard.html` has local uncommitted changes from a background regeneration.
+- `dashboard.py` and `dashboard.html` have uncommitted changes from this session; `systemd/` is untracked.
+- Verified `python3 dashboard.py --once` exits 0 (`14 snapshots`).
 
 ## Next Step
-- Set up an hourly cron job or systemd timer to run `python3 ~/Documents/Projects/agy-usage-tracker/tracker.py` (`tracker.py`).
+- Review and commit `dashboard.py`, `dashboard.html`, and `systemd/` if ready (`dashboard.py`, `dashboard.html`).
