@@ -146,7 +146,7 @@ def render_html(snapshots: list[dict]) -> str:
     .meta {{ color: var(--muted); font-size: 0.875rem; }}
     .cards {{
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
       gap: 16px;
       margin-bottom: 24px;
     }}
@@ -155,11 +155,18 @@ def render_html(snapshots: list[dict]) -> str:
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
     }}
+    .card.hidden {{ display: none; }}
+    .card-info {{ min-width: 0; }}
     .card-group {{ font-size: 0.75rem; color: var(--accent); text-transform: uppercase; letter-spacing: 0.04em; }}
-    .card-name {{ font-size: 0.95rem; margin: 4px 0 10px; color: var(--text); }}
-    .card-pct {{ font-size: 1.75rem; font-weight: 700; }}
-    .card-reset {{ font-size: 0.78rem; color: var(--muted); margin-top: 8px; }}
+    .card-name {{ font-size: 0.95rem; margin: 4px 0 8px; color: var(--text); }}
+    .card-pct {{ font-size: 1.65rem; font-weight: 700; }}
+    .card-reset {{ font-size: 0.78rem; color: var(--muted); margin-top: 6px; }}
+    .pie-wrap {{ flex-shrink: 0; width: 72px; height: 72px; }}
     .chart-panel {{
       background: var(--panel);
       border: 1px solid var(--border);
@@ -174,8 +181,20 @@ def render_html(snapshots: list[dict]) -> str:
       gap: 12px;
       margin-bottom: 12px;
     }}
-    .legend {{ display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.85rem; }}
-    .legend-item {{ display: flex; align-items: center; gap: 6px; color: var(--muted); }}
+    .legend {{ display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.85rem; }}
+    .legend-item {{
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      cursor: pointer;
+      user-select: none;
+    }}
+    .legend-item.off {{ opacity: 0.45; text-decoration: line-through; }}
     .swatch {{ width: 12px; height: 12px; border-radius: 3px; display: inline-block; }}
     canvas {{ width: 100%; height: 340px; display: block; }}
   </style>
@@ -198,24 +217,47 @@ def render_html(snapshots: list[dict]) -> str:
   <script>
     const DATA = {payload};
     const COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f87171", "#f472b6"];
+    const visible = new Set(DATA.series.map((s) => s.id));
 
     document.getElementById("meta").textContent =
       `Snapshots: ${{DATA.snapshotCount}} | Last snapshot: ${{DATA.lastTimestamp}} | Built: ${{DATA.generatedAt}}`;
 
+    function pieSvg(pct, color) {{
+      if (pct === null) return "";
+      const r = 28;
+      const c = 2 * Math.PI * r;
+      const filled = (Math.max(0, Math.min(100, pct)) / 100) * c;
+      return `
+        <svg class="pie-wrap" viewBox="0 0 72 72" aria-label="${{pct}}% remaining">
+          <circle cx="36" cy="36" r="${{r}}" fill="none" stroke="#334155" stroke-width="10" />
+          <circle cx="36" cy="36" r="${{r}}" fill="none" stroke="${{color}}" stroke-width="10"
+            stroke-dasharray="${{filled.toFixed(2)}} ${{c.toFixed(2)}}"
+            transform="rotate(-90 36 36)" />
+        </svg>
+      `;
+    }}
+
     const cardsEl = document.getElementById("cards");
-    if (!DATA.cards.length) {{
-      cardsEl.innerHTML = '<div class="card">No usage snapshots found yet.</div>';
-    }} else {{
-      DATA.cards.forEach((c) => {{
+    function renderCards() {{
+      cardsEl.innerHTML = "";
+      if (!DATA.cards.length) {{
+        cardsEl.innerHTML = '<div class="card">No usage snapshots found yet.</div>';
+        return;
+      }}
+      DATA.cards.forEach((c, idx) => {{
+        const color = COLORS[idx % COLORS.length];
         const div = document.createElement("div");
-        div.className = "card";
+        div.className = "card" + (visible.has(c.id) ? "" : " hidden");
         const pctText = c.pct === null ? "N/A" : `${{c.pct}}%`;
         const resetText = c.reset_time ? `Resets: ${{new Date(c.reset_time).toLocaleString()}}` : "No active reset window";
         div.innerHTML = `
-          <div class="card-group">${{c.group}}</div>
-          <div class="card-name">${{c.name}}</div>
-          <div class="card-pct">${{pctText}}</div>
-          <div class="card-reset">${{resetText}}</div>
+          <div class="card-info">
+            <div class="card-group">${{c.group}}</div>
+            <div class="card-name">${{c.name}}</div>
+            <div class="card-pct">${{pctText}}</div>
+            <div class="card-reset">${{resetText}}</div>
+          </div>
+          ${{pieSvg(c.pct, color)}}
         `;
         cardsEl.appendChild(div);
       }});
@@ -224,10 +266,22 @@ def render_html(snapshots: list[dict]) -> str:
     const legendEl = document.getElementById("legend");
     DATA.series.forEach((s, idx) => {{
       const color = COLORS[idx % COLORS.length];
-      const item = document.createElement("div");
-      item.className = "legend-item";
-      item.innerHTML = `<span class="swatch" style="background:${{color}}"></span>${{s.group}} — ${{s.name}}`;
-      legendEl.appendChild(item);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "legend-item";
+      btn.innerHTML = `<span class="swatch" style="background:${{color}}"></span>${{s.group}} — ${{s.name}}`;
+      btn.addEventListener("click", () => {{
+        if (visible.has(s.id)) {{
+          visible.delete(s.id);
+          btn.classList.add("off");
+        }} else {{
+          visible.add(s.id);
+          btn.classList.remove("off");
+        }}
+        renderCards();
+        drawChart();
+      }});
+      legendEl.appendChild(btn);
     }});
 
     function drawChart() {{
@@ -276,6 +330,7 @@ def render_html(snapshots: list[dict]) -> str:
       }}
 
       DATA.series.forEach((s, idx) => {{
+        if (!visible.has(s.id)) return;
         const color = COLORS[idx % COLORS.length];
         ctx.strokeStyle = color;
         ctx.fillStyle = color;
@@ -301,6 +356,7 @@ def render_html(snapshots: list[dict]) -> str:
       }});
     }}
 
+    renderCards();
     drawChart();
     window.addEventListener("resize", drawChart);
   </script>
