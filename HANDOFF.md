@@ -1,10 +1,11 @@
 # HANDOFF.md
 
 ## Completed
-- Scaffolded project continuity docs and initialized the Git repository.
+- Scaffolded `agy-usage-tracker` in `~/Projects/agy-usage-tracker`.
+- Implemented and verified `tracker.py` (appends timestamped `agy usage --json` snapshots to `data/usage.jsonl`).
 
 ## Current State
-- Clean working tree on `main` (local-only).
+- Clean working tree on `main` (local-only, no remote configured).
 
 ## Next Step
-- Implement `tracker.py` to run `agy usage --json` and append timestamped snapshots to `data/usage.jsonl`.
+- Set up an hourly cron job or systemd timer to run `python3 ~/Projects/agy-usage-tracker/tracker.py`, then build a charting script/UI for `data/usage.jsonl`.
