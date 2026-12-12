@@ -2,19 +2,32 @@
 """Generate dashboard.html from data/usage.jsonl, watch for changes, and serve it."""
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import partial
+from html import escape
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
+
+from transcript_stats import (
+    DEFAULT_BACKUP_DIR as BRAIN_BACKUP_DIR,
+    DEFAULT_BRAIN_DIR,
+    TRANSCRIPT_RELPATH,
+    as_int,
+    load_all_sidecars,
+    sync,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent
 DATA_FILE = ROOT_DIR / "data" / "usage.jsonl"
 OUTPUT_FILE = ROOT_DIR / "dashboard.html"
 DEFAULT_PORT = 8765
+TOKEN_FIELDS = ("steps", "input_tokens", "cache_read_tokens", "output_tokens")
+RECENT_DAYS = 7
 
 
 def load_snapshots(data_path: Path = DATA_FILE) -> list[dict]:
@@ -38,6 +51,7 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
     """Extract time-series points and latest bucket metadata from snapshots."""
     series_map: dict[str, dict] = {}
     latest_cards: list[dict] = []
+    five_hour_starts: set[str] = set()
 
     for snap in snapshots:
         ts = snap.get("timestamp")
@@ -75,11 +89,38 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
                         curr_dt = datetime.fromisoformat(ts)
                         reset_dt = datetime.fromisoformat(prev_reset.replace("Z", "+00:00"))
                         if prev_dt < reset_dt < curr_dt:
+                            pre_reset_dt = reset_dt - timedelta(seconds=1)
+                            if points[-1]["v"] < 100.0 and pre_reset_dt > prev_dt:
+                                points.append({"t": pre_reset_dt.isoformat(), "v": points[-1]["v"]})
                             points.append({"t": reset_dt.isoformat(), "v": 100.0})
                     except ValueError:
                         pass
                 points.append({"t": ts, "v": pct})
-                entry["_last_reset"] = bucket.get("reset_time")
+                reset_val = bucket.get("reset_time")
+                if reset_val and ("five hour" in b_name.lower() or "5h" in b_id.lower()):
+                    try:
+                        reset_dt = datetime.fromisoformat(reset_val.replace("Z", "+00:00"))
+                        five_hour_starts.add(reset_dt.isoformat())
+                        five_hour_starts.add((reset_dt - timedelta(hours=5)).isoformat())
+                    except ValueError:
+                        pass
+                entry["_last_reset"] = reset_val
+
+    now_dt = datetime.now(timezone.utc)
+    for entry in series_map.values():
+        points = entry["points"]
+        last_reset = entry["_last_reset"]
+        if points and last_reset:
+            try:
+                last_dt = datetime.fromisoformat(points[-1]["t"])
+                reset_dt = datetime.fromisoformat(last_reset.replace("Z", "+00:00"))
+                if last_dt < reset_dt <= now_dt:
+                    pre_reset_dt = reset_dt - timedelta(seconds=1)
+                    if points[-1]["v"] < 100.0 and pre_reset_dt > last_dt:
+                        points.append({"t": pre_reset_dt.isoformat(), "v": points[-1]["v"]})
+                    points.append({"t": reset_dt.isoformat(), "v": 100.0})
+            except ValueError:
+                pass
 
     if snapshots:
         last_groups = (
@@ -93,29 +134,115 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
             g_name = group.get("name", "Unknown")
             for bucket in group.get("buckets", []):
                 frac = bucket.get("remaining_fraction")
+                pct = round(float(frac) * 100.0, 1) if frac is not None else None
+                reset_time = bucket.get("reset_time", "")
+                if reset_time:
+                    try:
+                        if datetime.fromisoformat(reset_time.replace("Z", "+00:00")) <= now_dt:
+                            pct = 100.0
+                    except ValueError:
+                        pass
                 latest_cards.append(
                     {
                         "id": bucket.get("id", ""),
                         "group": g_name,
                         "name": bucket.get("name", ""),
-                        "pct": round(float(frac) * 100.0, 1) if frac is not None else None,
-                        "reset_time": bucket.get("reset_time", ""),
+                        "pct": pct,
+                        "reset_time": reset_time,
                         "description": bucket.get("description", ""),
                     }
                 )
 
-    return latest_cards, series_map
+    return latest_cards, series_map, sorted(five_hour_starts)
 
 
-def render_html(snapshots: list[dict]) -> str:
-    """Render a self-contained dashboard.html string from parsed snapshots."""
-    latest_cards, series_map = extract_series(snapshots)
+def brain_signature(brain_dir: Path = DEFAULT_BRAIN_DIR) -> tuple[int, int]:
+    """Return (transcript count, newest transcript mtime_ns) so the watcher sees new CLI activity."""
+    if not brain_dir.is_dir():
+        return (0, 0)
+    mtimes = [p.stat().st_mtime_ns for p in brain_dir.glob(f"*/{TRANSCRIPT_RELPATH}")]
+    return (len(mtimes), max(mtimes, default=0))
+
+
+def sync_transcripts() -> None:
+    """Refresh the transcript sidecars and print any errors to stderr."""
+    report = sync(DEFAULT_BRAIN_DIR, BRAIN_BACKUP_DIR)
+    for error in report["errors"]:
+        print(f"Transcript error: {error}", file=sys.stderr)
+
+
+def sum_model_totals(sidecars: list[dict]) -> dict[str, dict[str, int]]:
+    """Add up steps and token counts per model across all sidecars."""
+    totals: dict[str, dict[str, int]] = {}
+    for sidecar in sidecars:
+        for name, bucket in sidecar.get("models", {}).items():
+            row = totals.setdefault(name, dict.fromkeys(TOKEN_FIELDS, 0))
+            for field in TOKEN_FIELDS:
+                row[field] += as_int(bucket.get(field))
+    return totals
+
+
+def sum_daily_totals(sidecars: list[dict]) -> dict[str, dict[str, int]]:
+    """Return {UTC day: {model: input + output tokens}} across all sidecars."""
+    days: dict[str, dict[str, int]] = {}
+    for sidecar in sidecars:
+        for day, per_model in sidecar.get("days", {}).items():
+            row = days.setdefault(day, {})
+            for name, bucket in per_model.items():
+                tokens = as_int(bucket.get("input_tokens")) + as_int(bucket.get("output_tokens"))
+                row[name] = row.get(name, 0) + tokens
+    return days
+
+
+def html_table(headers: list[str], rows: list[list]) -> str:
+    """Return a small HTML table; numbers get thousands separators and all text is escaped."""
+    head = "".join(f"<th>{escape(str(h))}</th>" for h in headers)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{escape(f'{c:,}' if isinstance(c, int) else str(c))}</td>" for c in row) + "</tr>"
+        for row in rows
+    )
+    return f'<table class="tokens"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>'
+
+
+def render_transcript_html(sidecars: list[dict]) -> str:
+    """Render the Antigravity CLI token panel: totals per model and the most recent days."""
+    if not sidecars:
+        body = '<p class="muted">No transcript stats yet. Run <code>python3 transcript_stats.py</code>.</p>'
+    else:
+        totals = sum_model_totals(sidecars)
+        daily = sum_daily_totals(sidecars)
+        models = sorted(totals)
+        recent = sorted(daily)[-RECENT_DAYS:]
+        body = (
+            f'<p class="muted">{len(sidecars)} conversations</p>'
+            + html_table(
+                ["Model", "Steps", "Input", "Cache read", "Output"],
+                [[name, *(totals[name][f] for f in TOKEN_FIELDS)] for name in models],
+            )
+            + f"<h4>Last {RECENT_DAYS} active days (input + output)</h4>"
+            + html_table(
+                ["Day (UTC)", *models],
+                [[day, *(daily[day].get(name, 0) for name in models)] for day in recent],
+            )
+        )
+    return (
+        '<section class="chart-panel transcript-panel">'
+        '<div class="chart-header"><strong>Antigravity CLI Tokens</strong></div>'
+        f"{body}</section>"
+    )
+
+
+def render_html(snapshots: list[dict], sidecars: list[dict] | None = None) -> str:
+    """Render a self-contained dashboard.html string from parsed snapshots and transcript sidecars."""
+    transcript_html = render_transcript_html(sidecars or [])
+    latest_cards, series_map, five_hour_starts = extract_series(snapshots)
     last_ts = snapshots[-1].get("timestamp", "N/A") if snapshots else "No data yet"
     generated_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     payload = json.dumps(
         {
             "cards": latest_cards,
             "series": list(series_map.values()),
+            "fiveHourStarts": five_hour_starts,
             "snapshotCount": len(snapshots),
             "lastTimestamp": last_ts,
             "generatedAt": generated_at,
@@ -127,6 +254,7 @@ def render_html(snapshots: list[dict]) -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="refresh" content="60" />
   <title>AGY Usage Tracker</title>
   <style>
     :root {{
@@ -210,7 +338,48 @@ def render_html(snapshots: list[dict]) -> str:
     }}
     .legend-item.off {{ opacity: 0.45; text-decoration: line-through; }}
     .swatch {{ width: 12px; height: 12px; border-radius: 3px; display: inline-block; }}
+    .timespan-bar {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 12px;
+    }}
+    .timespan-btn {{
+      background: var(--bg);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 0.8rem;
+      cursor: pointer;
+    }}
+    .timespan-btn.active {{
+      color: var(--text);
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+    }}
+    .timespan-custom {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: 4px;
+    }}
+    .timespan-input, .timespan-select {{
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 0.8rem;
+    }}
+    .timespan-input {{ width: 72px; }}
     canvas {{ width: 100%; height: 340px; display: block; }}
+    .transcript-panel h4 {{ margin: 16px 0 0; font-size: 0.95rem; }}
+    .transcript-panel .muted {{ color: #94a3b8; font-size: 0.9rem; }}
+    table.tokens {{ width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.9rem; }}
+    table.tokens th, table.tokens td {{ text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--border); }}
+    table.tokens th:first-child, table.tokens td:first-child {{ text-align: left; }}
   </style>
 </head>
 <body>
@@ -225,13 +394,101 @@ def render_html(snapshots: list[dict]) -> str:
         <strong>Remaining Quota (%) Over Time</strong>
         <div class="legend" id="legend"></div>
       </div>
+      <div class="timespan-bar" id="timespanBar">
+        <button type="button" class="timespan-btn" data-ms="300000">5 min</button>
+        <button type="button" class="timespan-btn" data-ms="1800000">30 min</button>
+        <button type="button" class="timespan-btn" data-ms="3600000">1 hour</button>
+        <button type="button" class="timespan-btn" data-ms="18000000">5 hours</button>
+        <button type="button" class="timespan-btn" data-ms="86400000">24 hours</button>
+        <button type="button" class="timespan-btn" data-ms="604800000">1 week</button>
+        <button type="button" class="timespan-btn" data-ms="2592000000">1 month</button>
+        <button type="button" class="timespan-btn" data-ms="31536000000">1 year</button>
+        <button type="button" class="timespan-btn active" data-ms="all">All</button>
+        <span class="timespan-custom">
+          <input type="number" class="timespan-input" id="customSpanValue" min="1" placeholder="Custom" />
+          <select class="timespan-select" id="customSpanUnit">
+            <option value="60000">minutes</option>
+            <option value="3600000" selected>hours</option>
+            <option value="86400000">days</option>
+            <option value="604800000">weeks</option>
+            <option value="2592000000">months</option>
+            <option value="31536000000">years</option>
+          </select>
+        </span>
+      </div>
       <canvas id="chart"></canvas>
     </section>
+    {transcript_html}
   </div>
   <script>
     const DATA = {payload};
     const COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f87171", "#f472b6"];
+    const STORAGE_KEY = "agy_dashboard_state";
     const visible = new Set(DATA.series.map((s) => s.id));
+    let selectedSpanMs = null;
+
+    const spanButtons = document.querySelectorAll(".timespan-btn");
+    const customSpanValue = document.getElementById("customSpanValue");
+    const customSpanUnit = document.getElementById("customSpanUnit");
+
+    function saveState() {{
+      try {{
+        const hiddenIds = DATA.series.filter((s) => !visible.has(s.id)).map((s) => s.id);
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({{
+            hiddenIds,
+            spanMs: selectedSpanMs,
+            customValue: customSpanValue.value,
+            customUnit: customSpanUnit.value,
+          }})
+        );
+      }} catch (_e) {{}}
+    }}
+
+    (function loadState() {{
+      try {{
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return;
+        const state = JSON.parse(raw);
+        if (Array.isArray(state.hiddenIds)) {{
+          state.hiddenIds.forEach((id) => visible.delete(id));
+        }}
+        if (state.customValue) customSpanValue.value = state.customValue;
+        if (state.customUnit) customSpanUnit.value = state.customUnit;
+        if (state.spanMs === null || typeof state.spanMs === "number") {{
+          selectedSpanMs = state.spanMs;
+          spanButtons.forEach((b) => {{
+            const rawMs = b.dataset.ms;
+            const bMs = rawMs === "all" ? null : Number(rawMs);
+            b.classList.toggle("active", !state.customValue && bMs === selectedSpanMs);
+          }});
+        }}
+      }} catch (_e) {{}}
+    }})();
+
+    spanButtons.forEach((btn) => {{
+      btn.addEventListener("click", () => {{
+        spanButtons.forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        customSpanValue.value = "";
+        const raw = btn.dataset.ms;
+        selectedSpanMs = raw === "all" ? null : Number(raw);
+        saveState();
+        drawChart();
+      }});
+    }});
+
+    function applyCustomSpan() {{
+      const val = Number(customSpanValue.value);
+      if (!Number.isFinite(val) || val <= 0) return;
+      spanButtons.forEach((b) => b.classList.remove("active"));
+      selectedSpanMs = val * Number(customSpanUnit.value);
+      saveState();
+      drawChart();
+    }}
+    customSpanValue.addEventListener("input", applyCustomSpan);
+    customSpanUnit.addEventListener("change", applyCustomSpan);
 
     document.getElementById("meta").textContent =
       `Snapshots: ${{DATA.snapshotCount}} | Last snapshot: ${{DATA.lastTimestamp}} | Built: ${{DATA.generatedAt}}`;
@@ -282,7 +539,7 @@ def render_html(snapshots: list[dict]) -> str:
       const color = COLORS[idx % COLORS.length];
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "legend-item";
+      btn.className = visible.has(s.id) ? "legend-item" : "legend-item off";
       btn.innerHTML = `<span class="swatch" style="background:${{color}}"></span>${{s.group}} — ${{s.name}}`;
       btn.addEventListener("click", () => {{
         if (visible.has(s.id)) {{
@@ -292,6 +549,7 @@ def render_html(snapshots: list[dict]) -> str:
           visible.add(s.id);
           btn.classList.remove("off");
         }}
+        saveState();
         renderCards();
         drawChart();
       }});
@@ -319,23 +577,57 @@ def render_html(snapshots: list[dict]) -> str:
       ctx.font = "12px sans-serif";
       ctx.lineWidth = 1;
 
-      for (let pct = 0; pct <= 100; pct += 25) {{
-        const y = pad.top + plotH * (1 - pct / 100);
-        ctx.beginPath();
-        ctx.moveTo(pad.left, y);
-        ctx.lineTo(w - pad.right, y);
-        ctx.stroke();
-        ctx.fillText(`${{pct}}%`, 6, y + 4);
-      }}
-
       const allTimes = DATA.series.flatMap((s) => s.points.map((p) => new Date(p.t).getTime()));
       if (!allTimes.length) {{
         ctx.fillText("No time-series data to plot.", pad.left + 12, pad.top + 24);
         return;
       }}
-      const minT = Math.min(...allTimes);
       const maxT = Math.max(...allTimes);
+      const minT = selectedSpanMs ? maxT - selectedSpanMs : Math.min(...allTimes);
       const spanT = Math.max(1, maxT - minT);
+
+      const visibleSeries = DATA.series
+        .map((s, idx) => ({{
+          s,
+          idx,
+          pts: visible.has(s.id)
+            ? s.points.filter((p) => {{
+                const t = new Date(p.t).getTime();
+                return t >= minT && t <= maxT;
+              }})
+            : [],
+        }}))
+        .filter((item) => item.pts.length > 0);
+
+      const visibleVals = visibleSeries.flatMap((item) => item.pts.map((p) => p.v));
+      let minY = 0;
+      let maxY = 100;
+      if (visibleVals.length) {{
+        const rawMin = Math.min(...visibleVals);
+        const rawMax = Math.max(...visibleVals);
+        if (rawMax === rawMin) {{
+          minY = Math.max(0, Math.floor(rawMin - 5));
+          maxY = Math.min(100, Math.ceil(rawMax + 5));
+          if (maxY === minY) {{
+            minY = 0;
+            maxY = 100;
+          }}
+        }} else {{
+          minY = Math.max(0, Math.floor(rawMin));
+          maxY = Math.min(100, Math.ceil(rawMax));
+        }}
+      }}
+      const spanY = Math.max(1, maxY - minY);
+
+      for (let i = 0; i <= 4; i++) {{
+        const pct = minY + (spanY * i) / 4;
+        const y = pad.top + plotH * (1 - (pct - minY) / spanY);
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(w - pad.right, y);
+        ctx.stroke();
+        ctx.fillText(`${{Math.round(pct)}}%`, 6, y + 4);
+      }}
 
       ctx.fillText(new Date(minT).toLocaleTimeString(), pad.left, h - 10);
       if (maxT > minT) {{
@@ -343,26 +635,64 @@ def render_html(snapshots: list[dict]) -> str:
         ctx.fillText(endLabel, w - pad.right - ctx.measureText(endLabel).width, h - 10);
       }}
 
-      DATA.series.forEach((s, idx) => {{
-        if (!visible.has(s.id)) return;
+      // Dotted vertical lines when a new 5-hour limit started
+      ctx.save();
+      ctx.strokeStyle = "#64748b";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 4]);
+      (DATA.fiveHourStarts || []).forEach((iso) => {{
+        const t = new Date(iso).getTime();
+        if (t >= minT && t <= maxT) {{
+          const x = pad.left + ((t - minT) / spanT) * plotW;
+          ctx.beginPath();
+          ctx.moveTo(x, pad.top);
+          ctx.lineTo(x, pad.top + plotH);
+          ctx.stroke();
+        }}
+      }});
+      ctx.restore();
+
+      // Solid vertical lines when a new week started (Monday 00:00 local time)
+      ctx.save();
+      ctx.strokeStyle = "#94a3b8";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([]);
+      const weekCursor = new Date(minT);
+      weekCursor.setHours(0, 0, 0, 0);
+      const daysUntilMon = (1 - weekCursor.getDay() + 7) % 7;
+      weekCursor.setDate(weekCursor.getDate() + daysUntilMon);
+      while (weekCursor.getTime() <= maxT) {{
+        const t = weekCursor.getTime();
+        if (t >= minT) {{
+          const x = pad.left + ((t - minT) / spanT) * plotW;
+          ctx.beginPath();
+          ctx.moveTo(x, pad.top);
+          ctx.lineTo(x, pad.top + plotH);
+          ctx.stroke();
+        }}
+        weekCursor.setDate(weekCursor.getDate() + 7);
+      }}
+      ctx.restore();
+
+      visibleSeries.forEach(({{ pts, idx }}) => {{
         const color = COLORS[idx % COLORS.length];
         ctx.strokeStyle = color;
         ctx.fillStyle = color;
         ctx.lineWidth = 2;
         ctx.beginPath();
-        s.points.forEach((p, i) => {{
+        pts.forEach((p, i) => {{
           const t = new Date(p.t).getTime();
           const x = pad.left + ((t - minT) / spanT) * plotW;
-          const y = pad.top + plotH * (1 - p.v / 100);
+          const y = pad.top + plotH * (1 - (p.v - minY) / spanY);
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }});
         ctx.stroke();
 
-        s.points.forEach((p) => {{
+        pts.forEach((p) => {{
           const t = new Date(p.t).getTime();
           const x = pad.left + ((t - minT) / spanT) * plotW;
-          const y = pad.top + plotH * (1 - p.v / 100);
+          const y = pad.top + plotH * (1 - (p.v - minY) / spanY);
           ctx.beginPath();
           ctx.arc(x, y, 3, 0, Math.PI * 2);
           ctx.fill();
@@ -380,10 +710,11 @@ def render_html(snapshots: list[dict]) -> str:
 
 
 def build_dashboard(data_path: Path = DATA_FILE, output_path: Path = OUTPUT_FILE) -> None:
-    """Regenerate output_path from data_path."""
+    """Regenerate output_path from data_path and the transcript sidecars."""
     snapshots = load_snapshots(data_path)
-    html = render_html(snapshots)
-    output_path.write_text(html, encoding="utf-8")
+    sync_transcripts()
+    html_text = render_html(snapshots, load_all_sidecars(BRAIN_BACKUP_DIR))
+    output_path.write_text(html_text, encoding="utf-8")
     print(f"Generated {output_path.name} ({len(snapshots)} snapshots)")
 
 
@@ -394,16 +725,36 @@ def watch_loop(
     stop_event: threading.Event,
 ) -> None:
     """Poll data_path for mtime/size changes and rebuild output_path."""
-    last_sig: tuple[int, int] | None = None
+    last_sig: tuple | None = None
     while not stop_event.is_set():
         if data_path.exists():
             stat = data_path.stat()
-            sig = (stat.st_mtime_ns, stat.st_size)
+            data_sig = (stat.st_mtime_ns, stat.st_size)
         else:
-            sig = (0, 0)
+            data_sig = (0, 0)
+        sig = (data_sig, brain_signature())
         if sig != last_sig:
             build_dashboard(data_path, output_path)
             last_sig = sig
+        stop_event.wait(interval)
+
+
+def tracker_loop(interval: float, stop_event: threading.Event) -> None:
+    """Run tracker.py immediately and then every `interval` seconds."""
+    tracker_script = ROOT_DIR / "tracker.py"
+    while not stop_event.is_set():
+        try:
+            result = subprocess.run(
+                [sys.executable, str(tracker_script)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                err = (result.stderr or result.stdout).strip()
+                print(f"tracker.py exited {result.returncode}: {err}", file=sys.stderr)
+        except OSError as exc:
+            print(f"Failed to run tracker.py: {exc}", file=sys.stderr)
         stop_event.wait(interval)
 
 
@@ -411,6 +762,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build, watch, and serve AGY usage dashboard.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"HTTP port (default: {DEFAULT_PORT}, not 8000)")
     parser.add_argument("--interval", type=float, default=1.0, help="Watch poll interval in seconds (default: 1.0)")
+    parser.add_argument("--poll-interval", type=float, default=300.0, help="Tracker poll interval in seconds (default: 300, 0 to disable)")
     parser.add_argument("--once", action="store_true", help="Generate dashboard.html once and exit")
     parser.add_argument("--no-serve", action="store_true", help="Watch and regenerate dashboard.html without starting HTTP server")
     return parser.parse_args()
@@ -427,6 +779,14 @@ def main() -> int:
         return 0
 
     stop_event = threading.Event()
+    if args.poll_interval > 0:
+        poller = threading.Thread(
+            target=tracker_loop,
+            args=(args.poll_interval, stop_event),
+            daemon=True,
+        )
+        poller.start()
+
     if args.no_serve:
         try:
             watch_loop(DATA_FILE, OUTPUT_FILE, args.interval, stop_event)
