@@ -19,9 +19,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: added project (inferred from the most-referenced project path)
+NO_PROJECT = "(none)"
 TRANSCRIPT_RELPATH = Path(".system_generated") / "logs" / "transcript.jsonl"
 SIDECAR_SUFFIX = ".stats.json"
 UNKNOWN_MODEL = "unknown"
@@ -113,6 +115,26 @@ def utc_day(timestamp: str) -> str | None:
     return parsed.astimezone(timezone.utc).strftime("%Y-%m-%d")
 
 
+PROJECT_PATH = re.compile(
+    re.escape(str(Path.home())) + r"/(?:Documents/Projects|Projects)/([A-Za-z0-9._-]+)"
+)
+
+
+def infer_project(records: list[dict]) -> str:
+    """Return the project folder name (lower-cased) that the transcript refers to most, or NO_PROJECT.
+
+    Only the names are counted; the matched text itself is not stored.
+    """
+    counts: dict[str, int] = defaultdict(int)
+    for record in records:
+        text = json.dumps(record.get("tool_calls", "")) + str(record.get("content", ""))
+        for match in PROJECT_PATH.findall(text):
+            counts[match.lower()] += 1
+    if not counts:
+        return NO_PROJECT
+    return max(counts, key=lambda name: (counts[name], name))
+
+
 def summarise(conversation: str, source: Path, size: int, digest: str,
               records: list[dict], skipped: int, partial: bool) -> dict:
     """Build the sidecar dict: totals per model and per model per UTC day."""
@@ -129,6 +151,7 @@ def summarise(conversation: str, source: Path, size: int, digest: str,
     return {
         "schema": SCHEMA_VERSION,
         "conversation": conversation,
+        "project": infer_project(records),
         "source_size": size,
         "source_sha256": digest,
         "lines_skipped": skipped,

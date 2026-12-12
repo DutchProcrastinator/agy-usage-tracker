@@ -16,6 +16,7 @@ import time
 from transcript_stats import (
     SOURCES,
     TRANSCRIPT_RELPATH,
+    NO_PROJECT,
     as_int,
     load_all_sidecars,
     sync,
@@ -199,6 +200,23 @@ def sum_daily_totals(sidecars: list[dict]) -> dict[str, dict[str, int]]:
     return days
 
 
+def sum_project_totals(sidecars: list[dict]) -> dict[str, dict[str, int]]:
+    """Add up conversations, steps and tokens per inferred project across all sidecars."""
+    totals: dict[str, dict[str, int]] = {}
+    for sidecar in sidecars:
+        name = sidecar.get("project", NO_PROJECT)
+        row = totals.setdefault(name, {"conversations": 0, **dict.fromkeys(TOKEN_FIELDS, 0)})
+        row["conversations"] += 1
+        for field in TOKEN_FIELDS:
+            row[field] += as_int(sidecar_model_total(sidecar, field))
+    return totals
+
+
+def sidecar_model_total(sidecar: dict, field: str) -> int:
+    """Return one token field summed over all models in a sidecar."""
+    return sum(as_int(bucket.get(field)) for bucket in sidecar.get("models", {}).values())
+
+
 def html_table(headers: list[str], rows: list[list]) -> str:
     """Return a small HTML table; numbers get thousands separators and all text is escaped."""
     head = "".join(f"<th>{escape(str(h))}</th>" for h in headers)
@@ -231,6 +249,15 @@ def render_transcript_html(title: str, sidecars: list[dict]) -> str:
             + html_table(
                 ["Day (UTC)", *models],
                 [[day, *(daily[day].get(name, 0) for name in models)] for day in recent],
+            )
+            + "<h4>By project (inferred from project paths in tool calls)</h4>"
+            + html_table(
+                ["Project", "Conversations", "Steps", "Input", "Cache read", "Output"],
+                [
+                    [name, row["conversations"], row["steps"], row["input_tokens"],
+                     row["cache_read_tokens"], row["output_tokens"]]
+                    for name, row in sorted(sum_project_totals(sidecars).items())
+                ],
             )
         )
     return (

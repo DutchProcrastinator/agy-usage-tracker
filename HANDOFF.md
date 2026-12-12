@@ -1,6 +1,7 @@
 # HANDOFF.md
 
 ## Completed
+- Added a "By project" table to each token panel (conversations, steps, input, cache read, output). The project is inferred per conversation from the most-referenced `~/Documents/Projects/<name>` or `~/Projects/<name>` path in tool calls. Names are lower-cased, and conversations with no project path show as `(none)`. Sidecar schema bumped to 2, so all sidecars were rebuilt. Verified: project totals match the model totals in both sources. Not committed yet.
 - Added the Antigravity IDE source. `transcript_stats.py` now reads `~/.gemini/antigravity/brain/` as well as the CLI brain, with separate sidecar folders (`antigravity-brain` for CLI, `antigravity-ide-brain` for IDE). The dashboard has an "Antigravity IDE Tokens" panel next to the CLI one. Verified: IDE has 60 conversations and 2,036 steps, and the totals match the raw sums. No conversation appears in both sources.
 - Added a 24px gap between stacked chart boxes (`.chart-panel + .chart-panel`).
 - Restarted `agy-usage-dashboard.service`; the served page has both panels. Not yet checked in a browser.
@@ -14,5 +15,5 @@
 - `dashboard.py`, `dashboard.html` have uncommitted changes: the new panel, plus the older changes from before this session. `systemd/` is untracked.
 
 ## Next Step
-- Commit the IDE source and the spacing change.
-- Files: `transcript_stats.py`, `dashboard.py`, `README.md`, `TASKS.md`.
+- Commit the project table (`transcript_stats.py`, `dashboard.py`, `dashboard.html`, `HANDOFF.md`).
+- Check the project names: they are inferred, and conversations with no path show as `(none)`. Confirm the mapping looks right in the browser.
