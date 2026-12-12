@@ -11,6 +11,11 @@ Stack: Python 3 (standard library only).
 - Keep `TASKS.md`, `DECISIONS.md`, `README.md`, and `HANDOFF.md` current.
 - Keep `AGENTS.md` strictly under 60 lines.
 
+## Transcript Sources
+- `transcript_stats.py` reads Antigravity CLI and IDE transcripts. Never store prompt or response text; sidecars hold counts, models, UTC days and inferred project names only.
+- Sidecars live under `~/.gemini/backup/`, outside the repo. Keep CLI and IDE sidecars in separate folders.
+- Bump `SCHEMA_VERSION` in `transcript_stats.py` when the sidecar format changes.
+
 ## Coding Standards
 - Python 3.10+ using only the standard library (`subprocess`, `json`, `datetime`, `pathlib`).
 - Keep functions small, single-purpose, and well-documented.
