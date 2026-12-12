@@ -28,6 +28,7 @@ OUTPUT_FILE = ROOT_DIR / "dashboard.html"
 DEFAULT_PORT = 8765
 TOKEN_FIELDS = ("steps", "input_tokens", "cache_read_tokens", "output_tokens")
 RECENT_DAYS = 7
+GAP_THRESHOLD = timedelta(minutes=15)
 
 
 def load_snapshots(data_path: Path = DATA_FILE) -> list[dict]:
@@ -45,6 +46,24 @@ def load_snapshots(data_path: Path = DATA_FILE) -> list[dict]:
             except json.JSONDecodeError as exc:
                 print(f"Skipping malformed JSONL line {line_no}: {exc}", file=sys.stderr)
     return snapshots
+
+
+def find_gaps(snapshots: list[dict]) -> list[list[str]]:
+    """Return [start, end] timestamps of stretches with no snapshot for over GAP_THRESHOLD."""
+    stamps: list[tuple[datetime, str]] = []
+    for snap in snapshots:
+        ts = snap.get("timestamp")
+        if not ts:
+            continue
+        try:
+            stamps.append((datetime.fromisoformat(ts), ts))
+        except ValueError as exc:
+            print(f"Skipping bad snapshot timestamp {ts!r}: {exc}", file=sys.stderr)
+    return [
+        [start, end]
+        for (start_dt, start), (end_dt, end) in zip(stamps, stamps[1:])
+        if end_dt - start_dt > GAP_THRESHOLD
+    ]
 
 
 def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
@@ -281,6 +300,7 @@ def render_html(snapshots: list[dict], sidecars: dict[str, list[dict]] | None = 
             "cards": latest_cards,
             "series": list(series_map.values()),
             "fiveHourStarts": five_hour_starts,
+            "gaps": find_gaps(snapshots),
             "snapshotCount": len(snapshots),
             "lastTimestamp": last_ts,
             "generatedAt": generated_at,
@@ -595,6 +615,44 @@ def render_html(snapshots: list[dict], sidecars: dict[str, list[dict]] | None = 
       legendEl.appendChild(btn);
     }});
 
+    // Draw time labels at a regular, round local-time step
+    function drawTimeTicks(ctx, minT, maxT, plotW, pad, h) {{
+      const spanT = Math.max(1, maxT - minT);
+      const HOUR = 60;
+      const DAY = 24 * HOUR;
+      const steps = [1, 2, 5, 10, 15, 30, HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY];
+      const maxTicks = Math.max(2, Math.floor(plotW / 80));
+      let step = steps.find((m) => spanT / (m * 60000) <= maxTicks);
+      if (!step) step = DAY * Math.ceil(spanT / (DAY * 60000) / maxTicks);
+
+      const cursor = new Date(minT);
+      cursor.setHours(0, 0, 0, 0);
+      const advance = () => {{
+        if (step >= DAY) cursor.setDate(cursor.getDate() + step / DAY);
+        else cursor.setMinutes(cursor.getMinutes() + step);
+      }};
+      while (cursor.getTime() < minT) advance();
+
+      ctx.save();
+      ctx.textAlign = "center";
+      const baseY = h - pad.bottom;
+      while (cursor.getTime() <= maxT) {{
+        const x = pad.left + ((cursor.getTime() - minT) / spanT) * plotW;
+        const isMidnight = cursor.getHours() === 0 && cursor.getMinutes() === 0;
+        const label = isMidnight
+          ? cursor.toLocaleDateString([], {{ month: "short", day: "numeric" }})
+          : cursor.toLocaleTimeString([], {{ hour: "2-digit", minute: "2-digit" }});
+        ctx.beginPath();
+        ctx.moveTo(x, baseY);
+        ctx.lineTo(x, baseY + 5);
+        ctx.stroke();
+        const half = ctx.measureText(label).width / 2;
+        ctx.fillText(label, Math.min(Math.max(x, half), pad.left + plotW + pad.right - half), h - 10);
+        advance();
+      }}
+      ctx.restore();
+    }}
+
     function drawChart() {{
       const canvas = document.getElementById("chart");
       const dpr = window.devicePixelRatio || 1;
@@ -638,25 +696,9 @@ def render_html(snapshots: list[dict], sidecars: dict[str, list[dict]] | None = 
         }}))
         .filter((item) => item.pts.length > 0);
 
-      const visibleVals = visibleSeries.flatMap((item) => item.pts.map((p) => p.v));
-      let minY = 0;
-      let maxY = 100;
-      if (visibleVals.length) {{
-        const rawMin = Math.min(...visibleVals);
-        const rawMax = Math.max(...visibleVals);
-        if (rawMax === rawMin) {{
-          minY = Math.max(0, Math.floor(rawMin - 5));
-          maxY = Math.min(100, Math.ceil(rawMax + 5));
-          if (maxY === minY) {{
-            minY = 0;
-            maxY = 100;
-          }}
-        }} else {{
-          minY = Math.max(0, Math.floor(rawMin));
-          maxY = Math.min(100, Math.ceil(rawMax));
-        }}
-      }}
-      const spanY = Math.max(1, maxY - minY);
+      const minY = 0;
+      const maxY = 100;
+      const spanY = maxY - minY;
 
       for (let i = 0; i <= 4; i++) {{
         const pct = minY + (spanY * i) / 4;
@@ -668,11 +710,7 @@ def render_html(snapshots: list[dict], sidecars: dict[str, list[dict]] | None = 
         ctx.fillText(`${{Math.round(pct)}}%`, 6, y + 4);
       }}
 
-      ctx.fillText(new Date(minT).toLocaleTimeString(), pad.left, h - 10);
-      if (maxT > minT) {{
-        const endLabel = new Date(maxT).toLocaleTimeString();
-        ctx.fillText(endLabel, w - pad.right - ctx.measureText(endLabel).width, h - 10);
-      }}
+      drawTimeTicks(ctx, minT, maxT, plotW, pad, h);
 
       // Dotted vertical lines when a new 5-hour limit started
       ctx.save();
@@ -713,6 +751,9 @@ def render_html(snapshots: list[dict], sidecars: dict[str, list[dict]] | None = 
       }}
       ctx.restore();
 
+      const gaps = (DATA.gaps || []).map(([a, b]) => [new Date(a).getTime(), new Date(b).getTime()]);
+      const crossesGap = (t0, t1) => gaps.some(([a, b]) => t0 < b && t1 > a);
+
       visibleSeries.forEach(({{ pts, idx }}) => {{
         const color = COLORS[idx % COLORS.length];
         ctx.strokeStyle = color;
@@ -723,7 +764,7 @@ def render_html(snapshots: list[dict], sidecars: dict[str, list[dict]] | None = 
           const t = new Date(p.t).getTime();
           const x = pad.left + ((t - minT) / spanT) * plotW;
           const y = pad.top + plotH * (1 - (p.v - minY) / spanY);
-          if (i === 0) ctx.moveTo(x, y);
+          if (i === 0 || crossesGap(new Date(pts[i - 1].t).getTime(), t)) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }});
         ctx.stroke();
